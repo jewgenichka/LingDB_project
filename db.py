@@ -1,5 +1,7 @@
 import sqlite3
 import os
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
 if os.path.exists('/opt/render/project/src/data'):
     DB_DIR = '/opt/render/project/src/data'
@@ -474,3 +476,131 @@ def change_status(task_id):
         "UPDATE tasks SET status = 'pending' WHERE id = ?", (task_id,))
     conn.commit()
     conn.close
+
+
+def filter_by_params(name=None, authors=None, tags=None, olympiad=None, year=None, language=None):
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    conditions = []
+    params = []
+
+    if name and str(name).lower() != "null":
+        conditions.append("title LIKE ?")
+        params.append(f"%{name}%")
+    if authors:
+        for a in authors:
+            conditions.append("authors LIKE ?")
+            params.append(f"%{a}%")
+    if tags:
+        for t in tags:
+            conditions.append("tags LIKE ?")
+            params.append(f"%{t}%")
+    if olympiad:
+        for o in olympiad:
+            conditions.append("olympiad LIKE ?")
+            params.append(f"%{o}%")
+    if year and str(year).lower() != "null":
+        conditions.append("year = ?")
+        params.append(int(year))
+    if language:
+        for l in language:
+            conditions.append("language LIKE ?")
+            params.append(f"%{l}%")
+
+    if conditions:
+        sql = (
+            f"SELECT id, title, authors, olympiad, year, language, tags, "
+            f"task_text, task_text_ocr FROM tasks "
+            f"WHERE status = 'approved' AND ({' OR '.join(conditions)})"
+        )
+        cursor.execute(sql, params)
+    else:
+        cursor.execute(
+            "SELECT id, title, authors, olympiad, year, language, tags, "
+            "task_text, task_text_ocr FROM tasks WHERE status = 'approved'"
+        )
+
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+_model = None
+
+def get_model():
+    global _model
+    if _model is None:
+        _model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+    return _model
+
+
+def semantic_search(query: str, task_ids: list[int], top_n: int = 10):
+    if not task_ids or not query or not query.strip():
+        return []
+
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    placeholders = ','.join('?' for _ in task_ids)
+    cursor.execute(
+        f"SELECT id, title, task_text, task_text_ocr FROM tasks "
+        f"WHERE id IN ({placeholders}) AND status = 'approved'",
+        task_ids
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        return []
+
+    model = get_model()
+    query_emb = model.encode(query, normalize_embeddings=True)
+
+    scored = []
+    for row in rows:
+        text = row['task_text'] or row['task_text_ocr'] or ''
+        if not text.strip():
+            continue
+        text_emb = model.encode(text, normalize_embeddings=True)
+        score = float(np.dot(query_emb, text_emb))
+        scored.append({
+            'id': row['id'],
+            'title': row['title'],
+            'score': score,
+        })
+
+    scored.sort(key=lambda x: x['score'], reverse=True)
+    return scored[:top_n]
+
+def ai_search_combined(query, name=None, authors=None, tags=None, olympiad=None, year=None, language=None, top_n=10):
+    filtered = filter_by_params(name, authors, tags, olympiad, year, language)
+
+    if not filtered:
+        return []
+
+    ids = []
+    for task in filtered:
+        d = dict(task) if not isinstance(task, dict) else task
+        if d.get('id') is not None:
+            ids.append(d['id'])
+
+    return semantic_search(query, ids, top_n=top_n)
+
+
+def get_task_texts(ids):
+    if not ids:
+        return {}
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    placeholders = ','.join('?' for _ in ids)
+    cursor.execute(
+        f"SELECT id, title, task_text, task_text_ocr FROM tasks "
+        f"WHERE id IN ({placeholders})",
+        ids
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return {row['id']: dict(row) for row in rows}

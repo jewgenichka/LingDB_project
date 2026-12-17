@@ -1,7 +1,14 @@
+import json
+import pytesseract
+pytesseract.pytesseract.tesseract_cmd = '/opt/homebrew/bin/tesseract'
 import asyncio
 import os
 import re
 import sqlite3
+import pytesseract
+from PIL import Image
+from pdf2image import convert_from_path
+from pytesseract import pytesseract as _
 
 from create_bot import bot, dp, admins
 from aiogram import Router, F
@@ -11,20 +18,150 @@ from aiogram.types import Message
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from db import task_po_id, dai_authors, dai_olympiads, dai_lang, dai_tags
 from db import add_task, top_search, vivod_na_check, DB
+from db import ai_search_combined, get_task_texts
 from admin import admin
+from aiogram.types import BotCommand
 
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiohttp import web
 
+import aiohttp
+
+async def set_commands(bot):
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Начать работу"),
+        BotCommand(command="search", description="Поиск по базе данных"),
+        BotCommand(command="add", description="Предложить новую задачу"),
+        BotCommand(command="pending", description="Задачи на одобрении"),
+        BotCommand(command="listasks", description="Просмотр задач по параметрам"),
+        BotCommand(command="moderate", description="Сменить статус задачи"),
+        BotCommand(command="backup", description="Сохранить текущую версию базы данных"),
+        BotCommand(command="get", description="Достать любую задачу по ее id"),
+    ])
 
 async def health(request):
     return web.Response(text="ok")
 
 
+OLLAMA_URL = "http://localhost:11434/v1/chat/completions"
+OLLAMA_MODEL = "qwen3.5:9b"
+NODUL_WEBHOOK_URL = "https://webhook.nodul.ru/31042/prod/15cdb2bd-0dd8-44b6-9321-2f580a58cc0b"
+
+async def ai_describe_tasks(query: str, tasks: list[dict]) -> list[dict]:
+    if not tasks:
+        return []
+
+    tasks_text = "\n\n".join(
+        f"ID {t['id']} — {t.get('title') or 'Без названия'}\n"
+        f"Условие: {(t.get('task_text') or t.get('task_text_ocr') or '')[:800]}"
+        for t in tasks
+    )
+
+    prompt = (
+        f"Пользователь искал: {query}\n\n"
+        f"Вот найденные задачи:\n{tasks_text}\n\n"
+        f"Для каждой задачи дай краткое описание (1–2 предложения) о чём она, "
+        f"НЕ раскрывая ответ. Верни в формате:\n"
+        f"ID X: краткое описание\n"
+        f"Без лишних пояснений."
+    )
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            OLLAMA_URL,
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+            },
+        ) as resp:
+            data = await resp.json()
+            content = data["choices"][0]["message"]["content"]
+
+    descriptions = {}
+    for line in content.split("\n"):
+        line = line.strip()
+        if line.startswith("ID "):
+            try:
+                id_part, desc = line.split(":", 1)
+                task_id = int(id_part.replace("ID", "").strip())
+                descriptions[task_id] = desc.strip()
+            except (ValueError, IndexError):
+                continue
+
+    result = []
+    for t in tasks:
+        result.append({
+            'id': t['id'],
+            'title': t.get('title'),
+            'score': t.get('score'),
+            'description': descriptions.get(t['id'], ''),
+        })
+    return result
+
+
+async def ai_search(request):
+    raw = await request.text()
+    print("RAW BODY:", repr(raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        import ast
+        data = ast.literal_eval(raw)
+
+    name = data.get('name')
+    if name == "null":
+        name = None
+    authors = data.get('authors')
+    tags = data.get('tags')
+    olympiad = data.get('olympiad')
+    year = data.get('year')
+    if year == "null":
+        year = None
+    language = data.get('language')
+    query = data.get('query', '')
+
+    results = ai_search_combined(
+        query, name, authors, tags, olympiad, year, language, top_n=10
+    )
+
+    # Получаем условия для найденных задач
+    ids = [t['id'] for t in results]
+    texts = get_task_texts(ids)
+
+    tasks_for_ai = []
+    for t in results:
+        text_data = texts.get(t['id'], {})
+        tasks_for_ai.append({
+            'id': t['id'],
+            'title': t.get('title'),
+            'score': t.get('score'),
+            'task_text': text_data.get('task_text'),
+            'task_text_ocr': text_data.get('task_text_ocr'),
+        })
+
+    # Получаем описания от ИИ
+    described = await ai_describe_tasks(query, tasks_for_ai)
+
+    # Формируем текст для Telegram
+    if not described:
+        text = "Задачи не найдены."
+    else:
+        text = f"Нашёл задачи: {len(described)}\n\n"
+        for i, task in enumerate(described, 1):
+            text += f"{i}. {task['title'] or 'Без названия'} (id: {task['id']})\n"
+            if task.get('description'):
+                text += f"   {task['description']}\n"
+            text += "\n"
+
+    return web.json_response({'results': described, 'text': text})
+
+
 async def start_web():
     app = web.Application()
     app.router.add_get('/', health)
+    app.router.add_post('/ai_search', ai_search)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', int(os.environ.get('PORT', 10000)))
@@ -34,6 +171,9 @@ async def start_web():
 class SearchStates(StatesGroup):
     waiting_for_id = State()
 
+
+class AISearchStates(StatesGroup):
+    waiting_for_description = State()
 
 adm = admins
 
@@ -253,6 +393,42 @@ async def cmd_search(message: Message):
         reply_markup=make_params_keyboard([])
     )
 
+@start_router.message(Command('get'))
+async def cmd_get(message: Message, state: FSMContext):
+    await message.answer(
+        "Введи <b>ID задачи</b>, чтобы получить её условие и ответ:",
+        parse_mode="HTML"
+    )
+    await state.set_state(SearchStates.waiting_for_id)
+
+
+@start_router.message(Command('aisearch'))
+async def cmd_aisearch(message: Message, state: FSMContext):
+    await message.answer('''Здравствуйте! Я - ваш ИИ-помощник. 
+    Пришлите мне описание задачи, которую вы ищите, укажите все, что сможете вспомнить: 
+    название задачи и ее авторов, какие-то слова из условия или общую суть, раздел языка, 
+    на который составлена задача, олимпиада и год олимпиады, на которой эта задача могла быть 
+    представлена школьникам.''')
+    await state.set_state(AISearchStates.waiting_for_description)
+
+
+@start_router.message(AISearchStates.waiting_for_description)
+async def handle_aisearch_description(message: Message, state: FSMContext):
+    query = message.text.strip()
+    await state.clear()
+
+    # Отправляем в Nodul
+    async with aiohttp.ClientSession() as session:
+        async with session.post(NODUL_WEBHOOK_URL, json={"text": query}) as resp:
+            try:
+                data = await resp.json()
+            except Exception:
+                data = {}
+
+    # Nodul возвращает {'Status': 200, 'Body': '...', 'Headers': {...}}
+    text = data.get("Body") or data.get("text") or "Задачи не найдены."
+
+    await message.answer(text)
 
 # Обрабатывает все коллбеки от кнопок поиска
 async def handle_search_callbacks(callback: CallbackQuery):
@@ -1902,6 +2078,16 @@ async def taskfile(message: Message, user_id: int, is_file=True):
         year,
         language)
 
+    # Получаем id только что добавленной задачи
+    conn = sqlite3.connect(DB)
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM tasks ORDER BY id DESC LIMIT 1")
+    row = cur.fetchone()
+    conn.close()
+
+    if row and task_file_id:
+        await ocr_new_task(row[0], task_file_id)
+
     await message.answer('Спасибо! Твоя задача добавлена в базу данных.')
 
     admin_text = (
@@ -1910,16 +2096,48 @@ async def taskfile(message: Message, user_id: int, is_file=True):
         f"Прислал: {message.from_user.full_name} (@{message.from_user.username})"
     )
     for admin_id in adm:
-        await bot.send_message(chat_id=admin_id, text=admin_text, parse_mode="HTML")
+        try:
+            await bot.send_message(chat_id=admin_id, text=admin_text, parse_mode="HTML")
+        except Exception as e:
+            print(f"Не удалось отправить админу {admin_id}: {e}")
     if user_id in step:
         del step[user_id]
     if user_id in answers:
         del answers[user_id]
 
+
+async def ocr_new_task(task_id: int, file_id: str):
+    try:
+        file = await bot.get_file(file_id)
+        temp_path = f"temp_{task_id}"
+        await bot.download_file(file.file_path, temp_path)
+
+        if file.file_path.endswith('.pdf'):
+            images = convert_from_path(temp_path, dpi=200)
+            text = "\n".join(
+                pytesseract.image_to_string(img, lang="rus+eng")
+                for img in images
+            )
+        else:
+            img = Image.open(temp_path)
+            text = pytesseract.image_to_string(img, lang="rus+eng")
+
+        conn = sqlite3.connect(DB)
+        conn.execute(
+            "UPDATE tasks SET task_text_ocr = ? WHERE id = ?",
+            (text, task_id)
+        )
+        conn.commit()
+        conn.close()
+        print(f"OCR задачи {task_id}: {len(text)} символов")
+    except Exception as e:
+        print(f"OCR задачи {task_id} failed: {e}")
+
 # запуск бота
 
 
 async def main():
+    dp.startup.register(set_commands)
     asyncio.create_task(start_web())
     dp.include_router(admin)
     dp.include_router(start_router)
