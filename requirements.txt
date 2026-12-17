@@ -1,4 +1,7 @@
-asyncpg
-aiogram
-python-decouple
-sqlite3
+aiogram==3.34.0
+aiohttp==3.14.5
+aiofiles==25.1.0
+python-decouple==3.8
+pytesseract==0.3.13
+pdf2image==1.17.1
+pillow==13.0.0

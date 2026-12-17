@@ -1,7 +1,11 @@
 import sqlite3
 import os
-import numpy as np
-from sentence_transformers import SentenceTransformer
+try:
+    import numpy as np
+    from sentence_transformers import SentenceTransformer
+    HAS_EMBEDDINGS = True
+except ImportError:
+    HAS_EMBEDDINGS = False
 
 if os.path.exists('/opt/render/project/src/data'):
     DB_DIR = '/opt/render/project/src/data'
@@ -531,12 +535,16 @@ _model = None
 
 def get_model():
     global _model
+    if not HAS_EMBEDDINGS:
+        return None
     if _model is None:
         _model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
     return _model
 
 
-def semantic_search(query: str, task_ids: list[int], top_n: int = 10):
+def semantic_search(query: str, task_ids: list[int], top_n: int = 5):
+    if not HAS_EMBEDDINGS:
+        return []
     if not task_ids or not query or not query.strip():
         return []
 
