@@ -44,7 +44,8 @@ pytesseract.pytesseract.tesseract_cmd = "/opt/homebrew/bin/tesseract"
 OLLAMA_URL = "http://localhost:11434/v1/chat/completions"
 OLLAMA_MODEL = "qwen3.5:9b"
 NODUL_WEBHOOK_URL = "https://webhook.nodul.ru/31042/prod/15cdb2bd-0dd8-44b6-9321-2f580a58cc0b"
-NODUL_FOLLOW_URL = "ВСТАВИТЬ СЮДА"
+NODUL_FOLLOW_URL = "https://webhook.nodul.ru/31042/prod/6debec31-7e95-4e2c-a77f-ea84d3841f2f"
+NODUL_UNFOLLOW_URL = "https://webhook.nodul.ru/31042/prod/363741f2-70b9-4a73-8dbc-7a31b7141705"
 
 SEARCH_PARAM_LABELS = {
     "name": "Название задачи",
@@ -414,6 +415,7 @@ async def set_commands(bot) -> None:
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать работу"),
         BotCommand(command="search", description="Поиск по базе данных"),
+        BotCommand(command="aisearch", description="Умный поиск"),
         BotCommand(command="add", description="Предложить новую задачу"),
         BotCommand(command="pending", description="Задачи на одобрении"),
         BotCommand(command="listasks", description="Просмотр задач по параметрам"),
@@ -421,7 +423,7 @@ async def set_commands(bot) -> None:
         BotCommand(command="backup", description="Сохранить текущую версию базы данных"),
         BotCommand(command="get", description="Достать любую задачу по ее id"),
         BotCommand(command="follow", description="Подписаться на рассылку задач"),
-        BotCommand(command="aisearch", description="Умный поиск"),
+        BotCommand(command="unfollow", description="Отписаться от рассылки задач"),
     ])
 
 
@@ -524,9 +526,7 @@ async def ai_search(request):
     ]
 
     described = await ai_describe_tasks(query, tasks_for_ai)
-    if not described:
-        text = "Задачи не найдены."
-    else:
+    if described:
         lines = [f"Нашёл задачи: {len(described)}\n"]
         for i, task in enumerate(described, 1):
             lines.append(f"{i}. {task['title'] or 'Без названия'} (id: {task['id']})")
@@ -543,7 +543,8 @@ async def random_task(request):
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, title, task_text, task_text_ocr FROM tasks "
+        "SELECT id, title, task_text, task_file_id, language "
+        "FROM tasks "
         "WHERE status = 'approved' ORDER BY RANDOM() LIMIT 1"
     )
     row = cursor.fetchone()
@@ -552,10 +553,14 @@ async def random_task(request):
     if not row:
         return web.json_response({"error": "no tasks"}, status=404)
 
+    text = row["task_text"] or None
+
     return web.json_response({
         "id": row["id"],
         "title": row["title"],
-        "text": row["task_text"] or row["task_text_ocr"] or "",
+        "text": text,
+        "file_id": row["task_file_id"] if not text else None,
+        "language": row["language"],
     })
 
 
@@ -1215,7 +1220,10 @@ async def handle_aisearch_description(message: Message, state: FSMContext) -> No
     timeout = aiohttp.ClientTimeout(total=180)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(NODUL_WEBHOOK_URL, json={"text": query}) as resp:
+            async with session.post(
+                NODUL_WEBHOOK_URL,
+                json={"text": query, "chat_id": message.chat.id}
+            ) as resp:
                 print("NODUL STATUS:", resp.status)
                 raw = await resp.text()
                 print("NODUL BODY:", repr(raw))
@@ -1226,7 +1234,7 @@ async def handle_aisearch_description(message: Message, state: FSMContext) -> No
     except Exception as e:
         print(f"Nodul webhook error: {e}")
 
-    text = data.get("Body") or data.get("text") or "Задачи не найдены."
+    text = data.get("Body") or data.get("text")
     await message.answer(text)
 
 
@@ -1244,6 +1252,22 @@ async def cmd_follow(message: Message) -> None:
         except Exception as e:
             print(f"Nodul follow error: {e}")
     await message.answer("Ты подписался на еженедельную рассылку задач! 🎉")
+
+
+@start_router.message(Command("unfollow"))
+async def cmd_unfollow(message: Message) -> None:
+    if NODUL_UNFOLLOW_URL.startswith("http"):
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    NODUL_UNFOLLOW_URL,
+                    json={"user_id": message.from_user.id, "chat_id": message.chat.id},
+                ):
+                    pass
+        except Exception as e:
+            print(f"Nodul unfollow error: {e}")
+    await message.answer("Ты отписался от еженедельной рассылки задач((")
 
 
 @start_router.message(Command("backup"))
