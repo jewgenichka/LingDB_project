@@ -24,7 +24,7 @@ from pdf2image import convert_from_path
 from PIL import Image
 
 from admin import admin
-from create_bot import admins, bot, dp
+from create_bot import admins, bot, config, dp
 from db import (
     DB,
     add_task,
@@ -39,13 +39,16 @@ from db import (
     vivod_na_check,
 )
 
-pytesseract.pytesseract.tesseract_cmd = "/opt/homebrew/bin/tesseract"
+TESSERACT_CMD = config.get("TESSERACT_CMD", "")
+if TESSERACT_CMD:
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
 OLLAMA_URL = "http://localhost:11434/v1/chat/completions"
 OLLAMA_MODEL = "qwen3.5:9b"
-NODUL_WEBHOOK_URL = "https://webhook.nodul.ru/31042/prod/15cdb2bd-0dd8-44b6-9321-2f580a58cc0b"
-NODUL_FOLLOW_URL = "https://webhook.nodul.ru/31042/prod/6debec31-7e95-4e2c-a77f-ea84d3841f2f"
-NODUL_UNFOLLOW_URL = "https://webhook.nodul.ru/31042/prod/363741f2-70b9-4a73-8dbc-7a31b7141705"
+NODUL_WEBHOOK_URL = config.get("NODUL_WEBHOOK_URL", "")
+NODUL_FOLLOW_URL = config.get("NODUL_FOLLOW_URL", "")
+NODUL_UNFOLLOW_URL = config.get("NODUL_UNFOLLOW_URL", "")
+API_SECRET = config.get("API_SECRET", "")
 
 SEARCH_PARAM_LABELS = {
     "name": "Название задачи",
@@ -496,7 +499,12 @@ async def ai_search(request):
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        data = ast.literal_eval(raw)
+        try:
+            data = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            return web.json_response({"error": "bad request"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "bad request"}, status=400)
 
     name = None if data.get("name") == "null" else data.get("name")
     year = None if data.get("year") == "null" else data.get("year")
@@ -526,6 +534,7 @@ async def ai_search(request):
     ]
 
     described = await ai_describe_tasks(query, tasks_for_ai)
+    text = "Ничего не нашёл по такому описанию. Попробуй описать задачу иначе."
     if described:
         lines = [f"Нашёл задачи: {len(described)}\n"]
         for i, task in enumerate(described, 1):
@@ -564,8 +573,16 @@ async def random_task(request):
     })
 
 
-async def start_web() -> None:
-    app = web.Application()
+@web.middleware
+async def api_key_middleware(request, handler):
+    if API_SECRET and request.path != "/":
+        if request.headers.get("X-Api-Key") != API_SECRET:
+            return web.json_response({"error": "forbidden"}, status=403)
+    return await handler(request)
+
+
+async def start_web() -> web.AppRunner:
+    app = web.Application(middlewares=[api_key_middleware])
     app.router.add_get("/", health)
     app.router.add_post("/ai_search", ai_search)
     app.router.add_get("/random_task", random_task)
@@ -573,6 +590,7 @@ async def start_web() -> None:
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 10000)))
     await site.start()
+    return runner
 
 
 def _get_multi_items(param_type: str) -> list:
@@ -1235,6 +1253,8 @@ async def handle_aisearch_description(message: Message, state: FSMContext) -> No
         print(f"Nodul webhook error: {e}")
 
     text = data.get("Body") or data.get("text")
+    if not text:
+        text = "Не получилось выполнить поиск, попробуй ещё раз чуть позже."
     await message.answer(text)
 
 
@@ -1747,15 +1767,7 @@ async def ocr_new_task(task_id: int, file_id: str) -> None:
 
 async def main() -> None:
     dp.startup.register(set_commands)
-    web_runner = None
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_post("/ai_search", ai_search)
-    app.router.add_get("/random_task", random_task)
-    web_runner = web.AppRunner(app)
-    await web_runner.setup()
-    site = web.TCPSite(web_runner, "0.0.0.0", int(os.environ.get("PORT", 10000)))
-    await site.start()
+    web_runner = await start_web()
 
     dp.include_router(admin)
     dp.include_router(start_router)
