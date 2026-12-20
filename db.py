@@ -1,21 +1,23 @@
-import sqlite3
 import os
-try:
-    import numpy as np
-    from sentence_transformers import SentenceTransformer
-    HAS_EMBEDDINGS = True
-except ImportError:
-    HAS_EMBEDDINGS = False
+import re
+import sqlite3
 
-if os.path.exists('/opt/render/project/src/data'):
-    DB_DIR = '/opt/render/project/src/data'
-else:
-    DB_DIR = os.path.dirname(os.path.abspath(__file__))
 
-if not os.path.exists(DB_DIR):
-    os.makedirs(DB_DIR)
+def _default_db_dir():
+    configured = os.environ.get("DB_DIR", "").strip()
+    if configured:
+        return os.path.abspath(configured)
+    if os.path.isdir("/data"):
+        return "/data"
+    render_dir = "/opt/render/project/src/data"
+    if os.path.isdir(render_dir):
+        return render_dir
+    return os.path.dirname(os.path.abspath(__file__))
 
-DB = os.path.join(DB_DIR, 'olympiad_tasks.db')
+
+DB_DIR = _default_db_dir()
+os.makedirs(DB_DIR, exist_ok=True)
+DB = os.path.join(DB_DIR, "olympiad_tasks.db")
 
 
 def init_db():
@@ -24,28 +26,39 @@ def init_db():
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            -- здесь лежит Telegram ID приславшего
             sender_id INTEGER NOT NULL,
-
-            -- Условие задачи
             task_text TEXT,
             task_file_id TEXT,
-
-            -- Ответы
             answer_text TEXT,
             answer_file_id TEXT,
-
-            -- Метаданные
             title TEXT,
             authors TEXT,
             tags TEXT,
             olympiad TEXT,
             year INTEGER,
             language TEXT,
-
-            -- Технические поля
             status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(tasks)")}
+    if "task_text_ocr" not in columns:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN task_text_ocr TEXT")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS ai_search_bans (
+            user_id INTEGER PRIMARY KEY,
+            reason TEXT,
+            created_by INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS ai_search_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            query_excerpt TEXT NOT NULL,
+            reason TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
@@ -531,70 +544,72 @@ def filter_by_params(name=None, authors=None, tags=None, olympiad=None, year=Non
     return rows
 
 
-_model = None
-
-def get_model():
-    global _model
-    if not HAS_EMBEDDINGS:
-        return None
-    if _model is None:
-        _model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
-    return _model
+def _words(value):
+    return set(re.findall(r"[\w-]+", str(value or "").casefold(), flags=re.UNICODE))
 
 
-def semantic_search(query: str, task_ids: list[int], top_n: int = 5):
-    if not HAS_EMBEDDINGS:
-        return []
-    if not task_ids or not query or not query.strip():
-        return []
+def ai_search_candidates(query, params=None, top_n=30):
+    """Return a bounded SQLite lexical shortlist for GigaChat reranking."""
+    params = params or {}
+    terms = _words(query)
+    keywords = params.get("keywords", []) if isinstance(params, dict) else []
+    for keyword in keywords:
+        terms.update(_words(keyword))
+    terms = {term for term in terms if len(term) > 1}
 
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    placeholders = ','.join('?' for _ in task_ids)
-    cursor.execute(
-        f"SELECT id, title, task_text, task_text_ocr FROM tasks "
-        f"WHERE id IN ({placeholders}) AND status = 'approved'",
-        task_ids
-    )
-    rows = cursor.fetchall()
+    rows = conn.execute(
+        "SELECT id, title, authors, tags, olympiad, year, language, "
+        "task_text, task_text_ocr FROM tasks WHERE status = 'approved'"
+    ).fetchall()
     conn.close()
-
-    if not rows:
-        return []
-
-    model = get_model()
-    query_emb = model.encode(query, normalize_embeddings=True)
 
     scored = []
     for row in rows:
-        text = row['task_text'] or row['task_text_ocr'] or ''
-        if not text.strip():
-            continue
-        text_emb = model.encode(text, normalize_embeddings=True)
-        score = float(np.dot(query_emb, text_emb))
-        scored.append({
-            'id': row['id'],
-            'title': row['title'],
-            'score': score,
-        })
+        task = dict(row)
+        title = str(task.get("title") or "").casefold()
+        metadata = " ".join(str(task.get(k) or "") for k in (
+            "authors", "tags", "olympiad", "year", "language"
+        )).casefold()
+        body = " ".join(str(task.get(k) or "") for k in (
+            "task_text", "task_text_ocr"
+        )).casefold()
+        score = 0.0
+        for term in terms:
+            if term in title:
+                score += 4.0
+            elif term in metadata:
+                score += 2.5
+            elif term in body:
+                score += 1.0
+        for key, weight in (("name", 5.0), ("authors", 2.5), ("tags", 2.5),
+                            ("olympiad", 2.0), ("language", 1.5)):
+            value = params.get(key) if isinstance(params, dict) else None
+            values = value if isinstance(value, list) else [value]
+            target = title if key == "name" else metadata
+            for item in values:
+                if item and str(item).casefold() in target:
+                    score += weight
+        year = params.get("year") if isinstance(params, dict) else None
+        if year and str(year).isdigit() and str(task.get("year") or "") == str(year):
+            score += 4.0
+        if score > 0:
+            task["score"] = score
+            scored.append(task)
 
-    scored.sort(key=lambda x: x['score'], reverse=True)
-    return scored[:top_n]
+    scored.sort(key=lambda item: (-item["score"], item["id"]))
+    return scored[:max(1, min(int(top_n), 100))]
 
-def ai_search_combined(query, name=None, authors=None, tags=None, olympiad=None, year=None, language=None, top_n=10):
-    filtered = filter_by_params(name, authors, tags, olympiad, year, language)
 
-    if not filtered:
-        return []
-
-    ids = []
-    for task in filtered:
-        d = dict(task) if not isinstance(task, dict) else task
-        if d.get('id') is not None:
-            ids.append(d['id'])
-
-    return semantic_search(query, ids, top_n=top_n)
+def ai_search_combined(query, name=None, authors=None, tags=None, olympiad=None,
+                       year=None, language=None, top_n=30):
+    """Backward-compatible wrapper with no local ML/embedding inference."""
+    params = {
+        "name": name, "authors": authors, "tags": tags,
+        "olympiad": olympiad, "year": year, "language": language,
+    }
+    return ai_search_candidates(query, params=params, top_n=top_n)
 
 
 def get_task_texts(ids):

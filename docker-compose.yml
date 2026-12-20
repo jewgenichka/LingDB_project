@@ -1,0 +1,22 @@
+services:
+  lingdb:
+    build: .
+    container_name: lingdb
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_DIR: /data
+      PORT: 10000
+      TOKEN: ${TOKEN:?Set TOKEN in .env}
+      ADMINS: ${ADMINS:?Set ADMINS in .env}
+      GIGACHAT_AUTH_KEY: ${GIGACHAT_AUTH_KEY:?Set GIGACHAT_AUTH_KEY in .env}
+      API_SECRET: ${API_SECRET:?Set API_SECRET in .env}
+    ports:
+      - "${HOST_PORT:-10000}:10000"
+    volumes:
+      - lingdb_data:/data
+    init: true
+
+volumes:
+  lingdb_data:

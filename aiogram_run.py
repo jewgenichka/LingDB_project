@@ -1,5 +1,4 @@
 import asyncio
-import ast
 import json
 import os
 import re
@@ -25,15 +24,19 @@ from PIL import Image
 
 from admin import admin
 from create_bot import admins, bot, config, dp
+from gigachat_client import GigaChatClient
+from ai_search_service import AISearchService, validate_ai_search_request
+from moderation import (
+    add_ban, ensure_moderation_tables, is_banned, record_suspicious_query, remove_ban,
+)
 from db import (
     DB,
     add_task,
-    ai_search_combined,
+    init_db,
     dai_authors,
     dai_lang,
     dai_olympiads,
     dai_tags,
-    get_task_texts,
     task_po_id,
     top_search,
     vivod_na_check,
@@ -43,9 +46,10 @@ TESSERACT_CMD = config.get("TESSERACT_CMD", "")
 if TESSERACT_CMD:
     pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
-OLLAMA_URL = "http://localhost:11434/v1/chat/completions"
-OLLAMA_MODEL = "qwen3.5:9b"
-NODUL_WEBHOOK_URL = config.get("NODUL_WEBHOOK_URL", "")
+GIGACHAT = GigaChatClient(config.get("GIGACHAT_AUTH_KEY", ""))
+AI_SEARCH = AISearchService(GIGACHAT)
+AI_SEARCH_LAST_REQUEST = {}
+AI_SEARCH_COOLDOWN_SECONDS = 15
 NODUL_FOLLOW_URL = config.get("NODUL_FOLLOW_URL", "")
 NODUL_UNFOLLOW_URL = config.get("NODUL_UNFOLLOW_URL", "")
 API_SECRET = config.get("API_SECRET", "")
@@ -92,6 +96,10 @@ class SearchStates(StatesGroup):
 
 class AISearchStates(StatesGroup):
     waiting_for_description = State()
+
+
+class TaskSetStates(StatesGroup):
+    waiting_for_requirements = State()
 
 
 def clear_user_search_state(user_id: int, include_results: bool = True) -> None:
@@ -418,7 +426,10 @@ async def set_commands(bot) -> None:
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать работу"),
         BotCommand(command="search", description="Поиск по базе данных"),
-        BotCommand(command="aisearch", description="Умный поиск"),
+        BotCommand(command="aisearch", description="Умный поиск одной задачи"),
+        BotCommand(command="taskset", description="Подбор набора задач"),
+        BotCommand(command="aisearch_ban", description="Ограничить AI-поиск для пользователя"),
+        BotCommand(command="aisearch_unban", description="Снять ограничение AI-поиска"),
         BotCommand(command="add", description="Предложить новую задачу"),
         BotCommand(command="pending", description="Задачи на одобрении"),
         BotCommand(command="listasks", description="Просмотр задач по параметрам"),
@@ -434,117 +445,41 @@ async def health(request):
     return web.Response(text="ok")
 
 
-async def ai_describe_tasks(query: str, tasks: list[dict]) -> list[dict]:
-    if not tasks:
-        return []
-
-    tasks_text = "\n\n".join(
-        f"ID {t['id']} — {t.get('title') or 'Без названия'}\n"
-        f"Условие: {(t.get('task_text') or t.get('task_text_ocr') or '')[:800]}"
-        for t in tasks
+async def _notify_suspicious(user_id: int, query: str, reason: str) -> None:
+    record_suspicious_query(user_id, query, reason)
+    notification = (
+        "Подозрительный запрос AI-поиска\n"
+        f"Telegram ID: {user_id}\n"
+        f"Категория: {reason or 'не указана'}\n"
+        f"Фрагмент: {(query or '')[:300]}"
     )
-    prompt = (
-        f"Пользователь искал: {query}\n\n"
-        f"Вот найденные задачи:\n{tasks_text}\n\n"
-        "Для КАЖДОЙ задачи напиши ОДНО-ДВА коротких предложения (до 15 слов) о чём она. "
-        "НЕ рассуждай. НЕ пиши вступления, пояснения или вопросы. НЕ раскрывай ответ. "
-        "Строго формат, по одной строке на задачу:\n"
-        "ID X: краткое описание\n"
-        "ID Y: краткое описание\n"
-        "Только эти строки. Ничего больше."
-    )
-
-    timeout = aiohttp.ClientTimeout(total=180)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                OLLAMA_URL,
-                json={
-                    "model": OLLAMA_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "reasoning_effort": "none",
-                },
-            ) as resp:
-                data = await resp.json()
-                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-    except Exception as e:
-        print(f"Ollama describe error: {e}")
-        content = ""
-
-    descriptions = {}
-    for line in content.splitlines():
-        line = line.strip()
-        if not line.startswith("ID ") or ":" not in line:
-            continue
-        id_part, desc = line.split(":", 1)
+    for admin_id in adm:
         try:
-            descriptions[int(id_part.replace("ID", "").strip())] = desc.strip()
-        except ValueError:
-            continue
-
-    return [
-        {
-            "id": t["id"],
-            "title": t.get("title"),
-            "score": t.get("score"),
-            "description": descriptions.get(t["id"], ""),
-        }
-        for t in tasks
-    ]
+            await bot.send_message(chat_id=admin_id, text=notification, parse_mode=None)
+        except Exception as exc:
+            print(f"Suspicious-query notification failed: {type(exc).__name__}")
 
 
 async def ai_search(request):
-    raw = await request.text()
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        try:
-            data = ast.literal_eval(raw)
-        except (ValueError, SyntaxError):
-            return web.json_response({"error": "bad request"}, status=400)
-    if not isinstance(data, dict):
+        data = await request.json()
+    except (json.JSONDecodeError, ValueError, aiohttp.ContentTypeError, UnicodeDecodeError):
         return web.json_response({"error": "bad request"}, status=400)
+    try:
+        query, user_id = validate_ai_search_request(data)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if is_banned(user_id):
+        return web.json_response({"error": "AI search is unavailable"}, status=403)
 
-    name = None if data.get("name") == "null" else data.get("name")
-    year = None if data.get("year") == "null" else data.get("year")
-    query = data.get("query", "")
-
-    results = ai_search_combined(
-        query,
-        name,
-        data.get("authors"),
-        data.get("tags"),
-        data.get("olympiad"),
-        year,
-        data.get("language"),
-        top_n=5,
-    )
-
-    texts = get_task_texts([t["id"] for t in results])
-    tasks_for_ai = [
-        {
-            "id": t["id"],
-            "title": t.get("title"),
-            "score": t.get("score"),
-            "task_text": texts.get(t["id"], {}).get("task_text"),
-            "task_text_ocr": texts.get(t["id"], {}).get("task_text_ocr"),
-        }
-        for t in results
-    ]
-
-    described = await ai_describe_tasks(query, tasks_for_ai)
-    text = "Ничего не нашёл по такому описанию. Попробуй описать задачу иначе."
-    if described:
-        lines = [f"Нашёл задачи: {len(described)}\n"]
-        for i, task in enumerate(described, 1):
-            lines.append(f"{i}. {task['title'] or 'Без названия'} (id: {task['id']})")
-            if task.get("description"):
-                lines.append(f"   {task['description']}")
-            lines.append("")
-        text = "\n".join(lines).strip()
-
-    return web.json_response({"results": described, "text": text})
+    try:
+        result = await AI_SEARCH.search(query)
+    except Exception as exc:
+        print(f"HTTP AI search failed: {type(exc).__name__}")
+        return web.json_response({"error": "search temporarily unavailable"}, status=503)
+    if result.get("suspicious"):
+        await _notify_suspicious(user_id, query, result.get("reason", ""))
+    return web.json_response(result)
 
 
 async def random_task(request):
@@ -575,8 +510,12 @@ async def random_task(request):
 
 @web.middleware
 async def api_key_middleware(request, handler):
-    if API_SECRET and request.path != "/":
-        if request.headers.get("X-Api-Key") != API_SECRET:
+    if request.path != "/":
+        if not API_SECRET:
+            return web.json_response({"error": "server API key is not configured"}, status=503)
+        import hmac
+        supplied = request.headers.get("X-Api-Key", "")
+        if not hmac.compare_digest(supplied, API_SECRET):
             return web.json_response({"error": "forbidden"}, status=403)
     return await handler(request)
 
@@ -1219,12 +1158,11 @@ async def cmd_get(message: Message, state: FSMContext) -> None:
 
 @start_router.message(Command("aisearch"))
 async def cmd_aisearch(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await message.answer(
-        "Здравствуйте! Я - ваш ИИ-помощник.\n"
-        "Пришлите мне описание задачи, которую вы ищите, укажите все, что сможете вспомнить: "
-        "название задачи и ее авторов, какие-то слова из условия или общую суть, раздел языка, "
-        "на который составлена задача, олимпиада и год олимпиады, на которой эта задача могла быть "
-        "представлена школьникам."
+        "Пришли описание одной задачи: тему, слова из условия, язык, олимпиаду, год "
+        "или любые другие детали, которые помнишь.",
+        parse_mode=None,
     )
     await state.set_state(AISearchStates.waiting_for_description)
 
@@ -1233,29 +1171,97 @@ async def cmd_aisearch(message: Message, state: FSMContext) -> None:
 async def handle_aisearch_description(message: Message, state: FSMContext) -> None:
     query = (message.text or "").strip()
     await state.clear()
-
-    data = {}
-    timeout = aiohttp.ClientTimeout(total=180)
+    if not query:
+        await message.answer("Пришли текстовое описание задачи.", parse_mode=None)
+        return
+    if len(query) > 4000:
+        await message.answer("Описание слишком длинное. Сократи его до 4000 символов.", parse_mode=None)
+        return
+    user_id = message.from_user.id
+    if is_banned(user_id):
+        await message.answer("Умный поиск для этого пользователя недоступен.", parse_mode=None)
+        return
+    now = asyncio.get_running_loop().time()
+    remaining = AI_SEARCH_COOLDOWN_SECONDS - (now - AI_SEARCH_LAST_REQUEST.get(user_id, 0.0))
+    if remaining > 0:
+        await message.answer(f"Подожди ещё {int(remaining) + 1} сек. перед следующим поиском.", parse_mode=None)
+        return
+    AI_SEARCH_LAST_REQUEST[user_id] = now
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                NODUL_WEBHOOK_URL,
-                json={"text": query, "chat_id": message.chat.id}
-            ) as resp:
-                print("NODUL STATUS:", resp.status)
-                raw = await resp.text()
-                print("NODUL BODY:", repr(raw))
-                try:
-                    data = json.loads(raw)
-                except Exception:
-                    data = {}
-    except Exception as e:
-        print(f"Nodul webhook error: {e}")
+        result = await AI_SEARCH.search(query)
+        if result.get("suspicious"):
+            await _notify_suspicious(user_id, query, result.get("reason", ""))
+        await message.answer(result["text"], parse_mode=None)
+    except Exception as exc:
+        print(f"Telegram AI search failed: {type(exc).__name__}")
+        await message.answer("Поиск временно недоступен. Попробуй ещё раз позже.", parse_mode=None)
 
-    text = data.get("Body") or data.get("text")
-    if not text:
-        text = "Не получилось выполнить поиск, попробуй ещё раз чуть позже."
-    await message.answer(text)
+
+@start_router.message(Command("taskset"))
+async def cmd_taskset(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "Опиши, какие задачи нужны для набора. Например: две на одушевлённость, "
+        "две на дефектные парадигмы и две на морфологию прилагательных.",
+        parse_mode=None,
+    )
+    await state.set_state(TaskSetStates.waiting_for_requirements)
+
+
+@start_router.message(TaskSetStates.waiting_for_requirements)
+async def handle_taskset_request(message: Message, state: FSMContext) -> None:
+    query = (message.text or "").strip()
+    await state.clear()
+    if not query:
+        await message.answer("Пришли описание желаемого набора задач.", parse_mode=None)
+        return
+    if len(query) > 4000:
+        await message.answer("Описание слишком длинное. Сократи его до 4000 символов.", parse_mode=None)
+        return
+    user_id = message.from_user.id
+    if is_banned(user_id):
+        await message.answer("Подбор набора для этого пользователя недоступен.", parse_mode=None)
+        return
+    now = asyncio.get_running_loop().time()
+    remaining = AI_SEARCH_COOLDOWN_SECONDS - (now - AI_SEARCH_LAST_REQUEST.get(user_id, 0.0))
+    if remaining > 0:
+        await message.answer(f"Подожди ещё {int(remaining) + 1} сек. перед следующим запросом.", parse_mode=None)
+        return
+    AI_SEARCH_LAST_REQUEST[user_id] = now
+    try:
+        result = await AI_SEARCH.build_task_set(query)
+        if result.get("suspicious"):
+            await _notify_suspicious(user_id, query, result.get("reason", ""))
+        await message.answer(result["text"], parse_mode=None)
+    except Exception as exc:
+        print(f"Telegram task-set search failed: {type(exc).__name__}")
+        await message.answer("Подбор временно недоступен. Попробуй ещё раз позже.", parse_mode=None)
+
+
+@start_router.message(Command("aisearch_ban"))
+async def cmd_aisearch_ban(message: Message) -> None:
+    if message.from_user.id not in adm:
+        await message.answer("У вас нет прав для этого действия.", parse_mode=None)
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+        await message.answer("Формат: /aisearch_ban TELEGRAM_ID [причина]", parse_mode=None)
+        return
+    changed = add_ban(int(parts[1]), parts[2] if len(parts) > 2 else "", message.from_user.id)
+    await message.answer("Ограничение добавлено." if changed else "Пользователь уже ограничен.", parse_mode=None)
+
+
+@start_router.message(Command("aisearch_unban"))
+async def cmd_aisearch_unban(message: Message) -> None:
+    if message.from_user.id not in adm:
+        await message.answer("У вас нет прав для этого действия.", parse_mode=None)
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+        await message.answer("Формат: /aisearch_unban TELEGRAM_ID", parse_mode=None)
+        return
+    changed = remove_ban(int(parts[1]))
+    await message.answer("Ограничение снято." if changed else "Пользователь не найден в списке.", parse_mode=None)
 
 
 @start_router.message(Command("follow"))
@@ -1766,6 +1772,8 @@ async def ocr_new_task(task_id: int, file_id: str) -> None:
 
 
 async def main() -> None:
+    init_db()
+    ensure_moderation_tables()
     dp.startup.register(set_commands)
     web_runner = await start_web()
 

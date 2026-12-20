@@ -1,0 +1,12 @@
+.git
+.env
+.venv
+__pycache__
+*.py[cod]
+*.log
+temp_*
+AI.md
+AIsearch_LingDB.json
+Mailing_LingDB.json
+Subscribe_LingDB.json
+*.patch
