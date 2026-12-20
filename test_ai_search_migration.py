@@ -55,7 +55,10 @@ class FakeClient:
 
     async def complete(self, prompt, **kwargs):
         self.calls.append((prompt, kwargs))
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +66,7 @@ class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient([
             json.dumps({"suspicious": False, "params": {}, "keywords": ["коза"]}),
             json.dumps({"results": [{"id": 999, "description": "вымышленная задача"}]}),
+            json.dumps({"descriptions": [{"id": 17, "description": "Краткое описание задачи про козу."}]}),
         ])
         service = AISearchService(client)
         candidate = {"id": 17, "title": "Задача про козу", "score": 3, "task_text": "..."}
@@ -70,6 +74,25 @@ class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):
             result = await service.search("задача про козу")
         self.assertEqual([item["id"] for item in result["results"]], [17])
         self.assertIn("id: 17", result["text"])
+        self.assertIn("Краткое описание задачи про козу.", result["text"])
+
+    async def test_single_search_uses_condition_excerpt_if_description_call_fails(self):
+        client = FakeClient([
+            json.dumps({"suspicious": False, "params": {}, "keywords": []}),
+            json.dumps({"results": [{"id": 17}]}),
+            RuntimeError("summary unavailable"),
+        ])
+        service = AISearchService(client)
+        candidate = {
+            "id": 17,
+            "title": "Задача про закономерность",
+            "score": 3,
+            "task_text": "Найдите закономерность в приведённых языковых данных.",
+        }
+        with patch("ai_search_service.ai_search_candidates", return_value=[candidate]):
+            result = await service.search("задача про закономерность")
+        self.assertTrue(result["results"][0]["description"].startswith("Условие:"))
+        self.assertIn("Найдите закономерность", result["text"])
 
     async def test_task_set_fills_empty_group_without_duplicate_ids(self):
         requirements = ["одушевлённость", "дефектные парадигмы"]
@@ -79,6 +102,7 @@ class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):
                 {"requirement": requirements[0], "tasks": [{"id": 1, "description": "первая"}]},
                 {"requirement": requirements[1], "tasks": [{"id": 1}, {"id": 999}]},
             ]}),
+            json.dumps({"descriptions": [{"id": 2, "description": "Краткое описание второй задачи."}]}),
         ])
         service = AISearchService(client)
         task1 = {"id": 1, "title": "Задача 1", "score": 4}
@@ -93,6 +117,14 @@ class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):
         chosen = [task["id"] for group in result["assignments"] for task in group["tasks"]]
         self.assertEqual(chosen, [1, 2])
         self.assertEqual(len(chosen), len(set(chosen)))
+        task2 = next(
+            task for group in result["assignments"] for task in group["tasks"]
+            if task["id"] == 2
+        )
+        self.assertEqual(
+            task2["description"],
+            "Краткое описание второй задачи.",
+        )
 
     async def test_suspicious_single_search_returns_without_database_lookup(self):
         client = FakeClient([
