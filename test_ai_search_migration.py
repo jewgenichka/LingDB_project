@@ -3,10 +3,11 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import db
 import moderation
+from gigachat_client import GigaChatClient, GigaChatError
 from ai_search_service import (
     AISearchError,
     AISearchService,
@@ -59,6 +60,75 @@ class FakeClient:
         if isinstance(response, Exception):
             raise response
         return response
+
+
+class FakeHTTPResponse:
+    def __init__(self, status, payload=None, headers=None):
+        self.status = status
+        self.payload = payload
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+    async def json(self, content_type=None):
+        return self.payload
+
+
+class FakeHTTPSession:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+    def post(self, *args, **kwargs):
+        return self.response
+
+
+class GigaChatRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_http_429_then_returns_successful_json(self):
+        responses = [
+            FakeHTTPResponse(429, headers={"Retry-After": "0"}),
+            FakeHTTPResponse(200, payload={"ok": True}),
+        ]
+        client = GigaChatClient("test-key")
+
+        with patch(
+            "gigachat_client.aiohttp.ClientSession",
+            side_effect=lambda **kwargs: FakeHTTPSession(responses.pop(0)),
+        ), patch("gigachat_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await client._post_json(
+                "https://example.invalid/",
+                {},
+                timeout=None,
+                error_context="test endpoint",
+            )
+
+        self.assertEqual(result, {"ok": True})
+        sleep.assert_awaited_once_with(0.0)
+
+    async def test_non_retryable_http_status_is_preserved(self):
+        client = GigaChatClient("test-key")
+        with patch(
+            "gigachat_client.aiohttp.ClientSession",
+            return_value=FakeHTTPSession(FakeHTTPResponse(401)),
+        ):
+            with self.assertRaises(GigaChatError) as raised:
+                await client._post_json(
+                    "https://example.invalid/",
+                    {},
+                    timeout=None,
+                    error_context="test endpoint",
+                )
+
+        self.assertEqual(raised.exception.status_code, 401)
 
 
 class AISearchServiceTests(unittest.IsolatedAsyncioTestCase):

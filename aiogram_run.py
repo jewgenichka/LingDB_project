@@ -445,6 +445,13 @@ async def health(request):
     return web.Response(text="ok")
 
 
+def _safe_error_marker(exc: Exception) -> str:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return f"{type(exc).__name__} HTTP {status_code}"
+    return type(exc).__name__
+
+
 async def _notify_suspicious(user_id: int, query: str, reason: str) -> None:
     record_suspicious_query(user_id, query, reason)
     notification = (
@@ -475,7 +482,7 @@ async def ai_search(request):
     try:
         result = await AI_SEARCH.search(query)
     except Exception as exc:
-        print(f"HTTP AI search failed: {type(exc).__name__}")
+        print(f"HTTP AI search failed: {_safe_error_marker(exc)}")
         return web.json_response({"error": "search temporarily unavailable"}, status=503)
     if result.get("suspicious"):
         await _notify_suspicious(user_id, query, result.get("reason", ""))
@@ -1193,7 +1200,7 @@ async def handle_aisearch_description(message: Message, state: FSMContext) -> No
             await _notify_suspicious(user_id, query, result.get("reason", ""))
         await message.answer(result["text"], parse_mode=None)
     except Exception as exc:
-        print(f"Telegram AI search failed: {type(exc).__name__}")
+        print(f"Telegram AI search failed: {_safe_error_marker(exc)}")
         await message.answer("Поиск временно недоступен. Попробуй ещё раз позже.", parse_mode=None)
 
 
@@ -1234,7 +1241,7 @@ async def handle_taskset_request(message: Message, state: FSMContext) -> None:
             await _notify_suspicious(user_id, query, result.get("reason", ""))
         await message.answer(result["text"], parse_mode=None)
     except Exception as exc:
-        print(f"Telegram task-set search failed: {type(exc).__name__}")
+        print(f"Telegram task-set search failed: {_safe_error_marker(exc)}")
         await message.answer("Подбор временно недоступен. Попробуй ещё раз позже.", parse_mode=None)
 
 
